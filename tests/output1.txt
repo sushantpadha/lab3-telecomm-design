@@ -1,0 +1,114 @@
+[1m[96mAUDIO PROTOCOL RECEIVER[0m
+LOW FREQ      = 500 Hz
+HIGH FREQ     = 1500 Hz
+SYMBOL ON     = 0.4s
+SYMBOL OFF    = 0.1s
+SYMBOL PERIOD = 0.5s
+
+Listening...
+
+[96mSYNC: first tone detected = 0, symbol clock established[0m
+BIT=0 | votes 0:15 1:0 | state=IDLE
+SOF=0
+BIT=0 | votes 0:15 1:0 | state=IDLE
+SOF=00
+BIT=0 | votes 0:13 1:0 | state=IDLE
+SOF=000
+BIT=0 | votes 0:18 1:0 | state=IDLE
+SOF=0000
+BIT=0 | votes 0:18 1:0 | state=IDLE
+SOF=00000
+BIT=0 | votes 0:14 1:0 | state=IDLE
+SOF=000000
+BIT=0 | votes 0:20 1:0 | state=IDLE
+SOF=0000000
+BIT=0 | votes 0:13 1:0 | state=IDLE
+SOF=00000000
+BIT=0 | votes 0:14 1:0 | state=IDLE
+SOF=000000000
+BIT=1 | votes 0:3 1:17 | state=IDLE
+SOF=0000000001
+BIT=0 | votes 0:18 1:0 | state=IDLE
+SOF=00000000010
+BIT=1 | votes 0:2 1:17 | state=IDLE
+SOF=000000000101
+BIT=0 | votes 0:18 1:0 | state=IDLE
+SOF=000000001010
+BIT=1 | votes 0:3 1:16 | state=IDLE
+SOF=000000010101
+BIT=0 | votes 0:15 1:0 | state=IDLE
+SOF=000000101010
+BIT=1 | votes 0:2 1:17 | state=IDLE
+SOF=000001010101
+BIT=0 | votes 0:15 1:0 | state=IDLE
+SOF=000010101010
+BIT=1 | votes 0:3 1:14 | state=IDLE
+SOF=000101010101
+BIT=1 | votes 0:1 1:8 | state=IDLE
+SOF=001010101011
+BIT=1 | votes 0:2 1:15 | state=IDLE
+SOF=010101010111
+BIT=0 | votes 0:14 1:0 | state=IDLE
+SOF=101010101110
+[1m[92m*** SOF DETECTED: 101010101110 ***[0m
+[1m[95mSTATE: IDLE -> READ_SIZE[0m
+BIT=0 | votes 0:17 1:0 | state=READ_SIZE
+SIZE=0 | 1/5
+BIT=0 | votes 0:18 1:0 | state=READ_SIZE
+SIZE=00 | 2/5
+BIT=1 | votes 0:3 1:17 | state=READ_SIZE
+SIZE=001 | 3/5
+BIT=1 | votes 0:2 1:17 | state=READ_SIZE
+SIZE=0011 | 4/5
+BIT=1 | votes 0:2 1:15 | state=READ_SIZE
+SIZE=00111 | 5/5
+[1m[92mSIZE RECEIVED: 7 bits[0m
+[1m[95mSTATE: READ_SIZE -> READ_PAYLOAD[0m
+BIT=0 | votes 0:20 1:0 | state=READ_PAYLOAD
+PAYLOAD=0 | 1/7
+BIT=1 | votes 0:1 1:17 | state=READ_PAYLOAD
+PAYLOAD=01 | 2/7
+BIT=1 | votes 0:1 1:19 | state=READ_PAYLOAD
+PAYLOAD=011 | 3/7
+BIT=1 | votes 0:1 1:17 | state=READ_PAYLOAD
+PAYLOAD=0111 | 4/7
+BIT=1 | votes 0:0 1:17 | state=READ_PAYLOAD
+PAYLOAD=01111 | 5/7
+BIT=0 | votes 0:20 1:0 | state=READ_PAYLOAD
+PAYLOAD=011110 | 6/7
+BIT=0 | votes 0:19 1:0 | state=READ_PAYLOAD
+PAYLOAD=0111100 | 7/7
+[1m[92m*** FULL FRAME RECEIVED ***[0m
+[1m[92mPAYLOAD/CODEWORD: 0111100[0m
+[1m[95mSTATE: READ_PAYLOAD -> HAMMING_VALIDATE[0m
+HAMMING | codeword=0111100 | syndrome=00000 (0)
+HAMMING | no error detected
+HAMMING | corrected=0111100 | message=1100
+[1m[92m*** FRAME VALID — MESSAGE: 1100 ***[0m
+[1m[95mSTATE: HAMMING_VALIDATE -> SEND_ACK[0m
+[1m[96m*** SENDING ACK: 10 ***[0m
+[1m[96m*** ACK SENT: 10 ***[0m
+[95mSTATE: -> IDLE[0m
+[96mSYNC: first tone detected = 0, symbol clock established[0m
+BIT=0 | votes 0:12 1:0 | state=IDLE
+SOF=0
+BIT=0 | votes 0:12 1:0 | state=IDLE
+SOF=00
+BIT=0 | votes 0:15 1:0 | state=IDLE
+SOF=000
+BIT=0 | votes 0:13 1:0 | state=IDLE
+SOF=0000
+BIT=0 | votes 0:12 1:0 | state=IDLE
+SOF=00000
+BIT=0 | votes 0:18 1:0 | state=IDLE
+SOF=000000
+BIT=0 | votes 0:15 1:0 | state=IDLE
+SOF=0000000
+BIT=0 | votes 0:20 1:0 | state=IDLE
+SOF=00000000
+BIT=0 | votes 0:18 1:0 | state=IDLE
+SOF=000000000
+BIT=0 | votes 0:15 1:0 | state=IDLE
+SOF=0000000000
+BIT=0 | votes 0:15 1:0 | state=IDLE
+SOF=00000000000

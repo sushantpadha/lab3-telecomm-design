@@ -62,6 +62,14 @@ import numpy as np
 import sounddevice as sd
 from collections import deque
 
+RESET = "\033[0m"
+CYAN = "\033[96m"
+GREEN = "\033[92m"
+YELLOW = "\033[93m"
+RED = "\033[91m"
+MAGENTA = "\033[95m"
+BOLD = "\033[1m"
+
 
 # ============================================================
 # Physical-layer parameters
@@ -109,26 +117,27 @@ def hamming_decode(codeword):
 
         p <<= 1
 
-    print()
-    print(f"Received codeword : {codeword}")
-    print(f"Syndrome           : {syndrome:05b} ({syndrome})")
+    print(
+        f"HAMMING | codeword={codeword} | "
+        f"syndrome={syndrome:05b} ({syndrome})"
+    )
 
     if syndrome == 0:
-        print("No error detected.")
+        print("HAMMING | no error detected")
 
     elif syndrome <= n:
         print(
-            f"1-bit error at codeword position {syndrome}"
+            f"{YELLOW}HAMMING | 1-bit error at position {syndrome}{RESET}"
         )
 
         bits[syndrome] ^= 1
 
         print(
-            f"Corrected position : {syndrome}"
+            f"{YELLOW}HAMMING | corrected position={syndrome}{RESET}"
         )
 
     else:
-        print("Invalid syndrome. Frame rejected.")
+        print(f"{RED}Invalid syndrome. Frame rejected.{RESET}")
         return None
 
     p = 1
@@ -141,7 +150,7 @@ def hamming_decode(codeword):
                 parity ^= bits[pos]
 
         if parity:
-            print("Hamming validation FAILED.")
+            print(f"{RED}Hamming validation FAILED.{RESET}")
             return None
 
         p <<= 1
@@ -158,8 +167,9 @@ def hamming_decode(codeword):
         str(x) for x in bits[1:]
     )
 
-    print(f"Corrected codeword : {corrected}")
-    print(f"Decoded message    : {message}")
+    print(
+        f"HAMMING | corrected={corrected} | message={message}"
+    )
 
     return message
 
@@ -245,7 +255,7 @@ class Receiver:
 
     def transition(self, new_state):
         print(
-            f"\nSTATE: {self.state} -> {new_state}"
+            f"{BOLD}{MAGENTA}STATE: {self.state} -> {new_state}{RESET}"
         )
 
         self.state = new_state
@@ -277,7 +287,8 @@ class Receiver:
             return
 
         print(
-            f"\nINITIAL TONE DETECTED: {detected}"
+            f"{CYAN}SYNC: first tone detected = {detected}, "
+            f"symbol clock established{RESET}"
         )
 
         self.synced = True
@@ -314,7 +325,7 @@ class Receiver:
 
     def finish_slot(self):
         if not self.slot_votes:
-            print("\nSLOT: no tone evidence")
+            print(f"{RED}SLOT: no tone evidence -> lost sync{RESET}")
 
             self.synced = False
             return
@@ -324,12 +335,10 @@ class Receiver:
 
         bit = "1" if ones > zeros else "0"
 
-        print()
-        print("========================================")
-        print("SLOT COMPLETE")
-        print(f"Votes         : 0={zeros}, 1={ones}")
-        print(f"Decoded bit   : {bit}")
-        print("========================================")
+        print(
+            f"BIT={bit} | votes 0:{zeros} 1:{ones} | "
+            f"state={self.state}"
+        )
 
         self.process_decoded_bit(bit)
 
@@ -338,8 +347,6 @@ class Receiver:
     # ========================================================
 
     def process_decoded_bit(self, bit):
-        print(f"\nDECODED BIT = {bit}")
-        print(f"STATE = {self.state}")
 
         if self.state == "IDLE":
             self.search_sof(bit)
@@ -359,14 +366,12 @@ class Receiver:
 
         candidate = "".join(self.sof_bits)
 
-        print(f"SOF SEARCH = {candidate}")
+        print(f"SOF={candidate}")
 
         if candidate == SOF:
-            print()
-            print("========================================")
-            print("SOF DETECTED")
-            print(f"SOF = {SOF}")
-            print("========================================")
+            print(
+                f"{BOLD}{GREEN}*** SOF DETECTED: {SOF} ***{RESET}"
+            )
 
             self.sof_bits.clear()
             self.bits = []
@@ -380,9 +385,9 @@ class Receiver:
     def read_size(self, bit):
         self.bits.append(bit)
 
-        print(f"SIZE BIT = {bit}")
         print(
-            f"SIZE STREAM = {''.join(self.bits)}"
+            f"SIZE={''.join(self.bits)} | "
+            f"{len(self.bits)}/5"
         )
 
         if len(self.bits) != 5:
@@ -393,7 +398,9 @@ class Receiver:
             2
         )
 
-        print(f"\nSIZE = {self.size}")
+        print(
+            f"{BOLD}{GREEN}SIZE RECEIVED: {self.size} bits{RESET}"
+        )
 
         self.bits = []
 
@@ -411,9 +418,9 @@ class Receiver:
     def read_payload(self, bit):
         self.bits.append(bit)
 
-        print(f"PAYLOAD BIT = {bit}")
         print(
-            f"PAYLOAD = {''.join(self.bits)}"
+            f"PAYLOAD={''.join(self.bits)} | "
+            f"{len(self.bits)}/{self.size}"
         )
 
         if len(self.bits) != self.size:
@@ -422,7 +429,10 @@ class Receiver:
         self.payload = "".join(self.bits)
 
         print(
-            f"\nCOMPLETE PAYLOAD = {self.payload}"
+            f"{BOLD}{GREEN}*** FULL FRAME RECEIVED ***{RESET}"
+        )
+        print(
+            f"{BOLD}{GREEN}PAYLOAD/CODEWORD: {self.payload}{RESET}"
         )
 
         self.transition("HAMMING_VALIDATE")
@@ -445,7 +455,9 @@ class Receiver:
             self.reset()
             return
 
-        print(f"\nMESSAGE = {message}")
+        print(
+            f"{BOLD}{GREEN}*** FRAME VALID — MESSAGE: {message} ***{RESET}"
+        )
 
         self.transition("SEND_ACK")
 
@@ -456,7 +468,7 @@ class Receiver:
     # ========================================================
 
     def send_ack(self):
-        print("\nACK = 10")
+        print(f"{BOLD}{CYAN}*** SENDING ACK: 10 ***{RESET}")
 
         n = int(
             SAMPLE_RATE * SYMBOL_ON
@@ -495,7 +507,7 @@ class Receiver:
         sd.play(audio, SAMPLE_RATE)
         sd.wait()
 
-        print("ACK SENT.")
+        print(f"{BOLD}{CYAN}*** ACK SENT: 10 ***{RESET}")
 
         self.reset()
 
@@ -504,7 +516,7 @@ class Receiver:
     # ========================================================
 
     def reset(self):
-        print("\nSTATE: -> IDLE\n")
+        print(f"{MAGENTA}STATE: -> IDLE{RESET}")
 
         self.state = "IDLE"
 
@@ -527,9 +539,7 @@ class Receiver:
 def main():
     receiver = Receiver()
 
-    print("========================================")
-    print("AUDIO PROTOCOL RECEIVER")
-    print("========================================")
+    print(f"{BOLD}{CYAN}AUDIO PROTOCOL RECEIVER{RESET}")
 
     print(f"LOW FREQ      = {LOW_FREQ} Hz")
     print(f"HIGH FREQ     = {HIGH_FREQ} Hz")
