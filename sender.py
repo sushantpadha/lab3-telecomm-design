@@ -5,9 +5,13 @@ import sounddevice as sd
 LOW_FREQ = 500
 HIGH_FREQ = 1500
 SAMPLE_RATE = 44100
-SYMBOL_DURATION = 0.5
+
+SYMBOL_ON = 0.4
+SYMBOL_OFF = 0.1
+
 PRE_SILENCE = 3.0
 POST_SILENCE = 2.0
+
 AMPLITUDE = 0.25
 
 SOF = "101010101110"
@@ -55,8 +59,9 @@ def build_frame(message):
 
 
 def make_tone(freq):
-    n = int(SAMPLE_RATE * SYMBOL_DURATION)
+    n = int(SAMPLE_RATE * SYMBOL_ON)
     t = np.arange(n) / SAMPLE_RATE
+
     return (
         AMPLITUDE * np.sin(2 * np.pi * freq * t)
     ).astype(np.float32)
@@ -64,6 +69,11 @@ def make_tone(freq):
 
 LOW_TONE = make_tone(LOW_FREQ)
 HIGH_TONE = make_tone(HIGH_FREQ)
+
+SYMBOL_SILENCE = np.zeros(
+    int(SAMPLE_RATE * SYMBOL_OFF),
+    dtype=np.float32,
+)
 
 
 def send_frame(frame):
@@ -80,7 +90,10 @@ def send_frame(frame):
     audio = [silence_before]
 
     for bit in frame:
-        audio.append(HIGH_TONE if bit == "1" else LOW_TONE)
+        audio.append(
+            HIGH_TONE if bit == "1" else LOW_TONE
+        )
+        audio.append(SYMBOL_SILENCE)
 
     audio.append(silence_after)
 
@@ -120,13 +133,17 @@ def main():
             print("\nWaiting for ACK...")
             time.sleep(3)
 
-            ack = input("Did receiver send ACK? [y/N]: ").strip().lower()
+            ack = input(
+                "Did receiver send ACK? [y/N]: "
+            ).strip().lower()
 
             if ack == "y":
                 print("ACK received.")
                 break
 
-            print("No ACK. Retransmitting exact same frame.")
+            print(
+                "No ACK. Retransmitting exact same frame."
+            )
 
 
 if __name__ == "__main__":
