@@ -2,16 +2,29 @@ import time
 import numpy as np
 import sounddevice as sd
 
+# ============================================================
+# Physical-layer parameters
+# ============================================================
+
 LOW_FREQ = 500
 HIGH_FREQ = 1500
 SAMPLE_RATE = 44100
-SYMBOL_DURATION = 0.5
+
+SYMBOL_ON = 0.4
+SYMBOL_OFF = 0.1
+SYMBOL_PERIOD = SYMBOL_ON + SYMBOL_OFF
+
 PRE_SILENCE = 3.0
 POST_SILENCE = 2.0
+
 AMPLITUDE = 0.25
 
 SOF = "101010101110"
 
+
+# ============================================================
+# Hamming code
+# ============================================================
 
 def hamming_encode(message):
     m = len(message)
@@ -24,6 +37,7 @@ def hamming_encode(message):
     codeword = [0] * (n + 1)
 
     j = 0
+
     for pos in range(1, n + 1):
         if pos & (pos - 1):
             codeword[pos] = int(message[j])
@@ -31,32 +45,66 @@ def hamming_encode(message):
 
     for p in [1 << i for i in range(k)]:
         parity = 0
+
         for pos in range(1, n + 1):
             if pos & p:
                 parity ^= codeword[pos]
+
         codeword[p] = parity
 
     return "".join(map(str, codeword[1:]))
 
 
-def build_frame(message):
-    codeword = hamming_encode(message)
+def build_frame(message, error_index):
+    original_codeword = hamming_encode(message)
+    codeword = original_codeword
+
+    if error_index != -1:
+        codeword_list = list(codeword)
+
+        codeword_list[error_index] = (
+            "1" if codeword_list[error_index] == "0" else "0"
+        )
+
+        codeword = "".join(codeword_list)
+
     size = f"{len(codeword):05b}"
 
     frame = SOF + size + codeword
 
-    print(f"Message : {message}")
-    print(f"Size    : {size} ({len(codeword)} bits)")
-    print(f"Codeword: {codeword}")
-    print(f"SOF     : {SOF}")
-    print(f"FRAME   : {frame}")
+    print()
+    print("==================================================")
+    print(f"Message           : {message}")
+    print(f"Original codeword : {original_codeword}")
+
+    if error_index == -1:
+        print("Injected error    : none")
+    else:
+        print(
+            f"Injected error    : "
+            f"index {error_index} "
+            f"(codeword position {error_index + 1})"
+        )
+        print(f"Corrupted codeword: {codeword}")
+
+    print(f"Size              : {size} ({len(codeword)} bits)")
+    print(f"SOF               : {SOF}")
+    print(f"FRAME             : {frame}")
+    print("==================================================")
+    print()
 
     return frame
 
 
+# ============================================================
+# Audio generation
+# ============================================================
+
 def make_tone(freq):
-    n = int(SAMPLE_RATE * SYMBOL_DURATION)
+    n = int(SAMPLE_RATE * SYMBOL_ON)
+
     t = np.arange(n) / SAMPLE_RATE
+
     return (
         AMPLITUDE * np.sin(2 * np.pi * freq * t)
     ).astype(np.float32)
@@ -64,6 +112,11 @@ def make_tone(freq):
 
 LOW_TONE = make_tone(LOW_FREQ)
 HIGH_TONE = make_tone(HIGH_FREQ)
+
+SYMBOL_SILENCE = np.zeros(
+    int(SAMPLE_RATE * SYMBOL_OFF),
+    dtype=np.float32,
+)
 
 
 def send_frame(frame):
@@ -80,13 +133,17 @@ def send_frame(frame):
     audio = [silence_before]
 
     for bit in frame:
-        audio.append(HIGH_TONE if bit == "1" else LOW_TONE)
+        audio.append(
+            HIGH_TONE if bit == "1" else LOW_TONE
+        )
+
+        audio.append(SYMBOL_SILENCE)
 
     audio.append(silence_after)
 
     audio = np.concatenate(audio)
 
-    print("\nTransmitting:")
+    print("Transmitting exact frame:")
     print(frame)
 
     sd.play(audio, SAMPLE_RATE)
@@ -95,7 +152,16 @@ def send_frame(frame):
     print("Transmission complete.")
 
 
+# ============================================================
+# Main
+# ============================================================
+
 def main():
+    print("AUDIO PROTOCOL SENDER")
+    print(f"SYMBOL_ON     = {SYMBOL_ON}s")
+    print(f"SYMBOL_OFF    = {SYMBOL_OFF}s")
+    print(f"SYMBOL_PERIOD = {SYMBOL_PERIOD}s")
+
     while True:
         message = input(
             "\nEnter message bits (1-20 bits), or 'q' to quit: "
@@ -112,21 +178,55 @@ def main():
             print("Message must be at most 20 bits.")
             continue
 
-        frame = build_frame(message)
+        codeword = hamming_encode(message)
+
+        while True:
+            error_index = input(
+                f"Enter codeword bit index to flip "
+                f"(0-{len(codeword) - 1}), -1 for none: "
+            ).strip()
+
+            try:
+                error_index = int(error_index)
+            except ValueError:
+                print("Enter an integer.")
+                continue
+
+            if error_index == -1:
+                break
+
+            if 0 <= error_index < len(codeword):
+                break
+
+            print(
+                f"Index must be -1 or between "
+                f"0 and {len(codeword) - 1}."
+            )
+
+        frame = build_frame(message, error_index)
+
+        retransmissions = 0
 
         while True:
             send_frame(frame)
 
-            print("\nWaiting for ACK...")
+            print("Waiting up to 3 seconds for ACK...")
             time.sleep(3)
 
-            ack = input("Did receiver send ACK? [y/N]: ").strip().lower()
+            ack = input(
+                "Did receiver send ACK? [y/N]: "
+            ).strip().lower()
 
             if ack == "y":
                 print("ACK received.")
                 break
 
-            print("No ACK. Retransmitting exact same frame.")
+            retransmissions += 1
+
+            print(
+                f"No ACK. Retransmitting EXACT SAME frame "
+                f"(retransmission #{retransmissions})."
+            )
 
 
 if __name__ == "__main__":
