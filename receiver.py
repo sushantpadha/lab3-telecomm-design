@@ -1,6 +1,67 @@
+"""
+AUDIO-BASED RELIABLE PROTOCOL RECEIVER
+
+The receiver continuously listens to audio and converts the transmission
+into a stream of bits.
+
+Physical layer:
+    0 = 500 Hz tone
+    1 = 1500 Hz tone
+
+Each bit occupies exactly one 0.5-second slot:
+
+    0.4 s tone + 0.1 s silence
+
+Audio is processed in small 0.02-second chunks. These chunks are only
+used for tone detection; they are NOT individual bits.
+
+The receiver initially does not know where the first bit starts. The
+first detected tone establishes the start of the physical symbol clock.
+After that, the receiver processes one fixed 0.5-second slot at a time.
+
+Within each slot, all detected tones are collected as votes. The
+majority frequency determines the decoded bit. A brief detector
+dropout therefore does not immediately terminate or create a symbol.
+
+Silence is not decoded as a bit. It is simply the expected OFF portion
+of each physical slot.
+
+After physical decoding, the resulting bits are passed to the protocol
+state machine.
+
+Protocol:
+
+    IDLE
+      -> detect SOF
+      -> READ_SIZE
+      -> READ_PAYLOAD
+      -> HAMMING_VALIDATE
+      -> SEND_ACK
+      -> IDLE
+
+SOF is:
+
+    101010101110
+
+Once SOF is detected, the next 5 bits specify the payload size. The
+receiver then reads exactly that many bits; it does not use trailing
+silence to determine the payload length.
+
+The payload is a Hamming-protected codeword. Parity bits are at
+positions 1, 2, 4, 8, 16, ... . The syndrome identifies a single
+corrupted codeword position. After correction, the parity checks are
+performed again and the message bits are extracted.
+
+If Hamming validation fails, no ACK is sent.
+
+If validation succeeds, the receiver sends ACK = 10 using the same
+0.4-second tone + 0.1-second silence physical format.
+"""
+
 import numpy as np
 import sounddevice as sd
 from collections import deque
+
 
 # ============================================================
 # Physical-layer parameters
@@ -12,7 +73,7 @@ SAMPLE_RATE = 44100
 
 SYMBOL_ON = 0.4
 SYMBOL_OFF = 0.1
-SYMBOL_PERIOD = SYMBOL_ON + SYMBOL_OFF
+SYMBOL_PERIOD = 0.5
 
 CHUNK_DURATION = 0.02
 CHUNK_SIZE = int(SAMPLE_RATE * CHUNK_DURATION)
@@ -21,16 +82,11 @@ FREQ_TOLERANCE = 80
 ENERGY_THRESHOLD = 0.005
 TONE_RATIO_THRESHOLD = 2.0
 
-# Timing tolerances.
-MIN_TONE_DURATION = 0.25
-MAX_TONE_DURATION = 0.65
-MIN_SILENCE_DURATION = 0.04
-
 SOF = "101010101110"
 
 
 # ============================================================
-# Hamming code
+# Hamming
 # ============================================================
 
 def hamming_decode(codeword):
@@ -62,8 +118,7 @@ def hamming_decode(codeword):
 
     elif syndrome <= n:
         print(
-            f"1-bit error detected at "
-            f"codeword position {syndrome}."
+            f"1-bit error at codeword position {syndrome}"
         )
 
         bits[syndrome] ^= 1
@@ -73,13 +128,9 @@ def hamming_decode(codeword):
         )
 
     else:
-        print(
-            "ERROR: syndrome points outside "
-            "the received codeword."
-        )
+        print("Invalid syndrome. Frame rejected.")
         return None
 
-    # Verify that all parity checks now pass.
     p = 1
 
     while p <= n:
@@ -103,14 +154,18 @@ def hamming_decode(codeword):
 
     message = "".join(message)
 
-    print(f"Corrected codeword : {''.join(map(str, bits[1:]))}")
-    print(f"Decoded message     : {message}")
+    corrected = "".join(
+        str(x) for x in bits[1:]
+    )
+
+    print(f"Corrected codeword : {corrected}")
+    print(f"Decoded message    : {message}")
 
     return message
 
 
 # ============================================================
-# Tone detection
+# Tone detector
 # ============================================================
 
 def detect_tone(samples):
@@ -122,7 +177,7 @@ def detect_tone(samples):
 
     freqs = np.fft.rfftfreq(
         len(samples),
-        1 / SAMPLE_RATE,
+        1 / SAMPLE_RATE
     )
 
     low_band = (
@@ -135,10 +190,17 @@ def detect_tone(samples):
         <= FREQ_TOLERANCE
     )
 
-    low_power = np.max(spectrum[low_band])
-    high_power = np.max(spectrum[high_band])
+    low_power = np.max(
+        spectrum[low_band]
+    )
 
-    energy = np.sqrt(np.mean(samples ** 2))
+    high_power = np.max(
+        spectrum[high_band]
+    )
+
+    energy = np.sqrt(
+        np.mean(samples ** 2)
+    )
 
     if energy < ENERGY_THRESHOLD:
         return None
@@ -157,42 +219,28 @@ def detect_tone(samples):
 # ============================================================
 
 class Receiver:
-    MAX_DROPOUT_CHUNKS = 2
-    
+
     def __init__(self):
         self.state = "IDLE"
 
-        # ----------------------------------------------------
-        # Physical-layer symbol tracking
-        # ----------------------------------------------------
+        # Physical synchronization
+        self.synced = False
+        self.slot_start = 0
+        self.sample_clock = 0
 
-        self.current_tone = None
+        # Current physical slot
+        self.slot_votes = []
 
-        self.tone_chunks = 0
-        self.silence_chunks = 0
+        # Logical bit stream
+        self.sof_bits = deque(maxlen=len(SOF))
 
-        # ----------------------------------------------------
-        # Decoded bit stream
-        # ----------------------------------------------------
-
-        self.decoded_bits = deque(
-            maxlen=len(SOF)
-        )
-
-        # ----------------------------------------------------
-        # Frame state
-        # ----------------------------------------------------
-
+        # Current frame
+        self.bits = []
         self.size = None
         self.payload = ""
 
-        self.bits = []
-        
-        self.last_detected_tone = None
-        self.dropout_chunks = 0
-
     # ========================================================
-    # State machine
+    # State
     # ========================================================
 
     def transition(self, new_state):
@@ -202,144 +250,116 @@ class Receiver:
 
         self.state = new_state
 
-    # ============================================================
-# Audio processing
-# ============================================================
+    # ========================================================
+    # Audio
+    # ========================================================
 
     def process_chunk(self, chunk):
         detected = detect_tone(chunk)
 
-        if detected is not None:
-            self.last_detected_tone = detected
-            self.dropout_chunks = 0
-            self.process_tone(detected)
-            return
+        chunk_start = self.sample_clock
+        self.sample_clock += len(chunk)
 
-        if self.current_tone is not None:
-            self.dropout_chunks += 1
-
-            if self.dropout_chunks <= self.MAX_DROPOUT_CHUNKS:
-                # Brief detector dropout inside a tone.
-                # Do NOT treat it as silence.
-                self.process_tone(self.current_tone)
-                return
-
-        self.dropout_chunks = 0
-        self.process_silence()
-
-
-    def process_tone(self, tone):
-        if self.current_tone is None:
-            self.current_tone = tone
-            self.tone_chunks = 1
-            self.silence_chunks = 0
-            return
-
-        if tone == self.current_tone:
-            self.tone_chunks += 1
-            self.silence_chunks = 0
-            return
-
-        # A frequency change is a genuine tone transition.
-        # Finish the previous symbol before starting the new one.
-        self.finish_symbol()
-
-        self.current_tone = tone
-        self.tone_chunks = 1
-        self.silence_chunks = 0
-
-
-    def process_silence(self):
-        if self.current_tone is None:
-            return
-
-        self.silence_chunks += 1
-
-        silence_duration = (
-            self.silence_chunks * CHUNK_DURATION
-        )
-
-        # Silence is an alignment opportunity.
-        #
-        # It does NOT mean "the bit is definitely over" immediately.
-        # We only accept it as a boundary after the preceding tone
-        # has lasted long enough to be a valid symbol.
-        tone_duration = (
-            self.tone_chunks * CHUNK_DURATION
-        )
-
-        if (
-            tone_duration >= MIN_TONE_DURATION
-            and silence_duration >= MIN_SILENCE_DURATION
-        ):
-            self.finish_symbol()
-
-
-    def finish_symbol(self):
-        if self.current_tone is None:
-            return
-
-        tone_duration = (
-            self.tone_chunks * CHUNK_DURATION
-        )
-
-        bit = self.current_tone
-
-        self.current_tone = None
-        self.tone_chunks = 0
-        self.silence_chunks = 0
-
-        if tone_duration < MIN_TONE_DURATION:
-            return
-
-        if tone_duration > MAX_TONE_DURATION:
-            print(
-                f"Ignoring invalid tone "
-                f"({tone_duration:.3f}s)"
+        if not self.synced:
+            self.try_initial_sync(
+                detected,
+                chunk_start
             )
             return
 
-        print(
-            f"\nPHYSICAL SYMBOL:"
-            f" bit={bit}"
-            f" tone={tone_duration:.3f}s"
+        self.process_synced_chunk(
+            detected,
+            chunk_start
         )
 
-        # Exactly one decoded bit is produced here.
+    def try_initial_sync(self, detected, chunk_start):
+        if detected is None:
+            return
+
+        print(
+            f"\nINITIAL TONE DETECTED: {detected}"
+        )
+
+        self.synced = True
+        self.slot_start = chunk_start
+        self.slot_votes = [detected]
+
+    def process_synced_chunk(self, detected, chunk_start):
+        slot_length = int(
+            SYMBOL_PERIOD * SAMPLE_RATE
+        )
+
+        while chunk_start >= (
+            self.slot_start + slot_length
+        ):
+            self.finish_slot()
+
+            self.slot_start += slot_length
+            self.slot_votes = []
+
+        offset = chunk_start - self.slot_start
+        slot_time = offset / SAMPLE_RATE
+
+        # Tone is expected during the ON portion.
+        if slot_time < SYMBOL_ON:
+            if detected is not None:
+                self.slot_votes.append(detected)
+
+        # During OFF, we deliberately do nothing.
+        # Silence does not create or terminate a bit.
+
+    # ========================================================
+    # Complete one physical slot
+    # ========================================================
+
+    def finish_slot(self):
+        if not self.slot_votes:
+            print("\nSLOT: no tone evidence")
+
+            self.synced = False
+            return
+
+        zeros = self.slot_votes.count("0")
+        ones = self.slot_votes.count("1")
+
+        bit = "1" if ones > zeros else "0"
+
+        print()
+        print("========================================")
+        print("SLOT COMPLETE")
+        print(f"Votes         : 0={zeros}, 1={ones}")
+        print(f"Decoded bit   : {bit}")
+        print("========================================")
+
         self.process_decoded_bit(bit)
 
     # ========================================================
-    # Decoded-bit stream
+    # Logical bit stream
     # ========================================================
 
     def process_decoded_bit(self, bit):
-        print(
-            f"DECODED BIT: {bit}    "
-            f"STATE={self.state}"
-        )
+        print(f"\nDECODED BIT = {bit}")
+        print(f"STATE = {self.state}")
 
         if self.state == "IDLE":
             self.search_sof(bit)
 
         elif self.state == "READ_SIZE":
-            self.read_size_bit(bit)
+            self.read_size(bit)
 
         elif self.state == "READ_PAYLOAD":
-            self.read_payload_bit(bit)
+            self.read_payload(bit)
 
     # ========================================================
-    # SOF detection
+    # SOF
     # ========================================================
 
     def search_sof(self, bit):
-        # SOF detection happens ONLY on decoded bits.
-        self.decoded_bits.append(bit)
+        self.sof_bits.append(bit)
 
-        candidate = "".join(self.decoded_bits)
+        candidate = "".join(self.sof_bits)
 
-        print(
-            f"SOF SEARCH: {candidate}"
-        )
+        print(f"SOF SEARCH = {candidate}")
 
         if candidate == SOF:
             print()
@@ -348,7 +368,7 @@ class Receiver:
             print(f"SOF = {SOF}")
             print("========================================")
 
-            self.decoded_bits.clear()
+            self.sof_bits.clear()
             self.bits = []
 
             self.transition("READ_SIZE")
@@ -357,12 +377,12 @@ class Receiver:
     # Size
     # ========================================================
 
-    def read_size_bit(self, bit):
+    def read_size(self, bit):
         self.bits.append(bit)
 
+        print(f"SIZE BIT = {bit}")
         print(
-            f"SIZE BIT: {bit}    "
-            f"SIZE STREAM: {''.join(self.bits)}"
+            f"SIZE STREAM = {''.join(self.bits)}"
         )
 
         if len(self.bits) != 5:
@@ -370,17 +390,15 @@ class Receiver:
 
         self.size = int(
             "".join(self.bits),
-            2,
+            2
         )
 
-        print(
-            f"\nSIZE = {self.size} bits"
-        )
+        print(f"\nSIZE = {self.size}")
 
         self.bits = []
 
         if self.size <= 0:
-            print("ERROR: invalid size.")
+            print("Invalid size.")
             self.reset()
             return
 
@@ -390,12 +408,12 @@ class Receiver:
     # Payload
     # ========================================================
 
-    def read_payload_bit(self, bit):
+    def read_payload(self, bit):
         self.bits.append(bit)
 
+        print(f"PAYLOAD BIT = {bit}")
         print(
-            f"PAYLOAD BIT: {bit}    "
-            f"PAYLOAD: {''.join(self.bits)}"
+            f"PAYLOAD = {''.join(self.bits)}"
         )
 
         if len(self.bits) != self.size:
@@ -403,37 +421,31 @@ class Receiver:
 
         self.payload = "".join(self.bits)
 
-        print()
         print(
-            f"COMPLETE PAYLOAD: "
-            f"{self.payload}"
+            f"\nCOMPLETE PAYLOAD = {self.payload}"
         )
 
-        self.transition(
-            "HAMMING_VALIDATE"
-        )
+        self.transition("HAMMING_VALIDATE")
 
-        self.process_payload()
+        self.validate_payload()
 
     # ========================================================
-    # Hamming validation/correction
+    # Hamming
     # ========================================================
 
-    def process_payload(self):
-        result = hamming_decode(
+    def validate_payload(self):
+        message = hamming_decode(
             self.payload
         )
 
-        if result is None:
-            print()
+        if message is None:
             print("FRAME REJECTED.")
             print("NO ACK SENT.")
+
             self.reset()
             return
 
-        print(
-            f"\nMESSAGE = {result}"
-        )
+        print(f"\nMESSAGE = {message}")
 
         self.transition("SEND_ACK")
 
@@ -444,8 +456,7 @@ class Receiver:
     # ========================================================
 
     def send_ack(self):
-        print()
-        print("ACK = 10")
+        print("\nACK = 10")
 
         n = int(
             SAMPLE_RATE * SYMBOL_ON
@@ -468,27 +479,20 @@ class Receiver:
         ).astype(np.float32)
 
         silence = np.zeros(
-            int(
-                SYMBOL_OFF
-                * SAMPLE_RATE
-            ),
-            dtype=np.float32,
+            int(SAMPLE_RATE * SYMBOL_OFF),
+            dtype=np.float32
         )
 
-        # ACK has exactly the same physical
-        # symbol structure: tone + silence.
-        audio = np.concatenate([
-            low,
-            silence,
-            high,
-            silence,
-        ])
-
-        sd.play(
-            audio,
-            SAMPLE_RATE,
+        audio = np.concatenate(
+            [
+                low,
+                silence,
+                high,
+                silence
+            ]
         )
 
+        sd.play(audio, SAMPLE_RATE)
         sd.wait()
 
         print("ACK SENT.")
@@ -504,15 +508,16 @@ class Receiver:
 
         self.state = "IDLE"
 
-        self.current_tone = None
-        self.tone_chunks = 0
-        self.silence_chunks = 0
+        self.synced = False
+        self.slot_start = self.sample_clock
 
-        self.decoded_bits.clear()
+        self.slot_votes = []
 
+        self.sof_bits.clear()
+
+        self.bits = []
         self.size = None
         self.payload = ""
-        self.bits = []
 
 
 # ============================================================
@@ -525,12 +530,13 @@ def main():
     print("========================================")
     print("AUDIO PROTOCOL RECEIVER")
     print("========================================")
-    print(f"LOW FREQ       = {LOW_FREQ} Hz")
-    print(f"HIGH FREQ      = {HIGH_FREQ} Hz")
-    print(f"SYMBOL ON      = {SYMBOL_ON}s")
-    print(f"SYMBOL OFF     = {SYMBOL_OFF}s")
-    print(f"SYMBOL PERIOD  = {SYMBOL_PERIOD}s")
-    print(f"PROCESS CHUNK  = {CHUNK_DURATION}s")
+
+    print(f"LOW FREQ      = {LOW_FREQ} Hz")
+    print(f"HIGH FREQ     = {HIGH_FREQ} Hz")
+    print(f"SYMBOL ON     = {SYMBOL_ON}s")
+    print(f"SYMBOL OFF    = {SYMBOL_OFF}s")
+    print(f"SYMBOL PERIOD = {SYMBOL_PERIOD}s")
+
     print()
     print("Listening...")
     print()
@@ -539,7 +545,7 @@ def main():
         samplerate=SAMPLE_RATE,
         channels=1,
         dtype="float32",
-        blocksize=CHUNK_SIZE,
+        blocksize=CHUNK_SIZE
     ) as stream:
 
         while True:
@@ -549,7 +555,7 @@ def main():
 
             if overflowed:
                 print(
-                    "WARNING: audio input overflow"
+                    "WARNING: input overflow"
                 )
 
             receiver.process_chunk(

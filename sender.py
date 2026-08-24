@@ -21,6 +21,34 @@ AMPLITUDE = 0.25
 
 SOF = "101010101110"
 
+## utils
+RESET = "\033[0m"
+GREEN = "\033[92m"   # message bits
+CYAN = "\033[96m"    # Hamming parity bits
+YELLOW = "\033[93m"  # injected error
+
+def color_codeword(codeword, error_index=-1):
+    parts = []
+
+    for i, bit in enumerate(codeword):
+        pos = i + 1
+
+        if pos & (pos - 1):
+            color = GREEN
+            label = "M"
+        else:
+            color = CYAN
+            label = "H"
+
+        if i == error_index:
+            color = YELLOW
+
+        parts.append(
+            f"{color}{bit}{RESET}"
+        )
+
+    return "".join(parts)
+
 
 # ============================================================
 # Hamming code
@@ -55,6 +83,19 @@ def hamming_encode(message):
     return "".join(map(str, codeword[1:]))
 
 
+def message_index_to_codeword_position(message_index):
+    message_pos = 0
+
+    for codeword_pos in range(1, 26):
+        if codeword_pos & (codeword_pos - 1):
+            if message_pos == message_index:
+                return codeword_pos
+
+            message_pos += 1
+
+    return 0
+
+
 def build_frame(message, error_index):
     original_codeword = hamming_encode(message)
     codeword = original_codeword
@@ -75,21 +116,27 @@ def build_frame(message, error_index):
     print()
     print("==================================================")
     print(f"Message           : {message}")
-    print(f"Original codeword : {original_codeword}")
+    print(f"Original codeword : {color_codeword(original_codeword)}")
 
     if error_index == -1:
         print("Injected error    : none")
     else:
         print(
             f"Injected error    : "
-            f"index {error_index} "
-            f"(codeword position {error_index + 1})"
+            f"codeword position {error_index + 1}"
         )
-        print(f"Corrupted codeword: {codeword}")
+        print(
+            f"Corrupted codeword: "
+            f"{color_codeword(codeword, error_index)}"
+        )
 
     print(f"Size              : {size} ({len(codeword)} bits)")
     print(f"SOF               : {SOF}")
-    print(f"FRAME             : {frame}")
+    print("Legend            : "
+        f"{GREEN}M = message{RESET}, "
+        f"{CYAN}H = Hamming parity{RESET}, "
+        f"{YELLOW}yellow = error{RESET}")
+    print(f"FRAME             : {SOF}{size}{color_codeword(codeword, error_index)}")
     print("==================================================")
     print()
 
@@ -182,8 +229,8 @@ def main():
 
         while True:
             error_index = input(
-                f"Enter codeword bit index to flip "
-                f"(0-{len(codeword) - 1}), -1 for none: "
+                f"Enter MESSAGE bit index to flip "
+                f"(0-{len(message) - 1}), -1 for none: "
             ).strip()
 
             try:
@@ -195,15 +242,25 @@ def main():
             if error_index == -1:
                 break
 
-            if 0 <= error_index < len(codeword):
+            if 0 <= error_index < len(message):
                 break
 
             print(
                 f"Index must be -1 or between "
-                f"0 and {len(codeword) - 1}."
+                f"0 and {len(message) - 1}."
             )
+            
+        if error_index != -1:
+            codeword_error_index = (
+                message_index_to_codeword_position(error_index) - 1
+            )
+        else:
+            codeword_error_index = -1
 
-        frame = build_frame(message, error_index)
+        frame = build_frame(
+            message,
+            codeword_error_index
+        )
 
         retransmissions = 0
 
