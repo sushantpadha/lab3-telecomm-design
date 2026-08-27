@@ -689,46 +689,61 @@ class Receiver:
 # ============================================================
 # Main
 # ============================================================
+import sys
+import select
+import tty
+import termios
+
+def is_ctrl_p_pressed():
+    # Non-blocking check for pending keypress on stdin
+    if select.select([sys.stdin], [], [], 0)[0]:
+        char = sys.stdin.read(1)
+        if char == '\x10':  # \x10 is ASCII for Ctrl+P
+            return True
+    return False
 
 def main():
     receiver = Receiver()
 
-    print(
-        f"{BOLD}{CYAN}"
-        f"AUDIO PROTOCOL RECEIVER"
-        f"{RESET}"
-    )
-
+    print(f"{BOLD}{CYAN}AUDIO PROTOCOL RECEIVER{RESET}")
     print(f"LOW FREQ      = {LOW_FREQ} Hz")
     print(f"HIGH FREQ     = {HIGH_FREQ} Hz")
     print(f"SYMBOL ON     = {SYMBOL_ON}s")
     print(f"SYMBOL OFF    = {SYMBOL_OFF}s")
     print(f"SYMBOL PERIOD = {SYMBOL_PERIOD}s")
+    print("\nListening... (Press Ctrl+P to Pause/Resume)\n")
 
-    print()
-    print("Listening...")
-    print()
+    # Put terminal into raw mode so Ctrl+P is read instantly
+    old_settings = termios.tcgetattr(sys.stdin)
+    tty.setcbreak(sys.stdin.fileno())
 
-    with sd.InputStream(
-        samplerate=SAMPLE_RATE,
-        channels=1,
-        dtype="float32",
-        blocksize=CHUNK_SIZE
-    ) as stream:
+    try:
+        with sd.InputStream(
+            samplerate=SAMPLE_RATE,
+            channels=1,
+            dtype="float32",
+            blocksize=CHUNK_SIZE
+        ) as stream:
 
-        paused = False
+            paused = False
 
-        while True:
-            try:
-                chunk, overflowed = stream.read(CHUNK_SIZE)
-            except KeyboardInterrupt:
-                paused = not paused
-                print("PAUSED" if paused else "RESUMED")
-                continue
+            while True:
+                # Check for Ctrl+P
+                if is_ctrl_p_pressed():
+                    paused = not paused
+                    if paused:
+                        print("\n[PAUSED - Listening stopped. Press Ctrl+P to resume/restart]\n")
+                    else:
+                        print("\n[RESUMED - Resetting receiver state...]\n")
+                        receiver = Receiver()  # Restart receiver state from scratch
 
-            if not paused:
-                receiver.process_chunk(chunk[:, 0])
+                if not paused:
+                    chunk, overflowed = stream.read(CHUNK_SIZE)
+                    receiver.process_chunk(chunk[:, 0])
 
+    finally:
+        # Restore terminal settings on exit
+        termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_settings)
 
 if __name__ == "__main__":
     main()
