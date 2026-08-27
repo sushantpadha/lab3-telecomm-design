@@ -1,5 +1,5 @@
 """
-AUDIO-BASED RELIABLE PROTOCOL RECEIVER
+RECEIVER
 
 The receiver continuously listens to audio and converts the transmission
 into a stream of bits.
@@ -19,10 +19,6 @@ The receiver initially does not know where the first bit starts. The
 first detected tone establishes the start of the physical symbol clock.
 After that, the receiver processes one fixed 0.5-second slot at a time.
 
-Within each slot, all detected tones are collected as votes. The
-majority frequency determines the decoded bit. A brief detector
-dropout therefore does not immediately terminate or create a symbol.
-
 Silence is not decoded as a bit. It is simply the expected OFF portion
 of each physical slot.
 
@@ -33,6 +29,7 @@ Protocol:
 
     IDLE
       -> detect SOF
+      -> READ_SEQ
       -> READ_SIZE
       -> READ_PAYLOAD
       -> HAMMING_VALIDATE
@@ -43,9 +40,11 @@ SOF is:
 
     101010101110
 
-Once SOF is detected, the next 5 bits specify the payload size. The
-receiver then reads exactly that many bits; it does not use trailing
-silence to determine the payload length.
+SOF, SEQ, and SIZE are NOT bit-stuffed.
+
+Bit stuffing is removed only while reading the payload. The payload
+size specifies the number of UNSTUFFED payload bits, so stuffed bits do
+not count toward size.
 
 The payload is a Hamming-protected codeword. Parity bits are at
 positions 1, 2, 4, 8, 16, ... . The syndrome identifies a single
@@ -54,8 +53,11 @@ performed again and the message bits are extracted.
 
 If Hamming validation fails, no ACK is sent.
 
-If validation succeeds, the receiver sends ACK = 10 using the same
-0.4-second tone + 0.1-second silence physical format.
+If validation succeeds for the expected sequence number, the message
+is delivered and ACK = 10<seq> is sent.
+
+If a valid frame has the previous sequence number, it is a duplicate.
+The message is not delivered again, but its ACK is retransmitted.
 """
 
 import numpy as np
@@ -81,7 +83,9 @@ SAMPLE_RATE = 44100
 
 SYMBOL_ON = 0.4
 SYMBOL_OFF = 0.1
-SYMBOL_PERIOD = 0.5
+SYMBOL_PERIOD = SYMBOL_OFF + SYMBOL_ON
+
+POST_SILENCE = 2.0
 
 CHUNK_DURATION = 0.02
 CHUNK_SIZE = int(SAMPLE_RATE * CHUNK_DURATION)
@@ -90,11 +94,8 @@ FREQ_TOLERANCE = 80
 ENERGY_THRESHOLD = 0.005
 TONE_RATIO_THRESHOLD = 2.0
 
-MIN_TONE_DURATION = 0.25
-MAX_TONE_DURATION = 0.55
-MIN_SILENCE_DURATION = 0.05
-
 SOF = "101010101110"
+STUFF_PATTERN = "10101010111"
 
 
 # ============================================================
@@ -106,7 +107,6 @@ def hamming_decode(codeword):
     n = len(codeword)
 
     syndrome = 0
-
     p = 1
 
     while p <= n:
@@ -131,17 +131,25 @@ def hamming_decode(codeword):
 
     elif syndrome <= n:
         print(
-            f"{YELLOW}HAMMING | 1-bit error at position {syndrome}{RESET}"
+            f"{YELLOW}"
+            f"HAMMING | 1-bit error at position {syndrome}"
+            f"{RESET}"
         )
 
         bits[syndrome] ^= 1
 
         print(
-            f"{YELLOW}HAMMING | corrected position={syndrome}{RESET}"
+            f"{YELLOW}"
+            f"HAMMING | corrected position={syndrome}"
+            f"{RESET}"
         )
 
     else:
-        print(f"{RED}Invalid syndrome. Frame rejected.{RESET}")
+        print(
+            f"{RED}"
+            f"Invalid syndrome. Frame rejected."
+            f"{RESET}"
+        )
         return None
 
     p = 1
@@ -154,7 +162,11 @@ def hamming_decode(codeword):
                 parity ^= bits[pos]
 
         if parity:
-            print(f"{RED}Hamming validation FAILED.{RESET}")
+            print(
+                f"{RED}"
+                f"Hamming validation FAILED."
+                f"{RESET}"
+            )
             return None
 
         p <<= 1
@@ -241,11 +253,9 @@ class Receiver:
         self.synced = False
         self.slot_start = 0
         self.sample_clock = 0
-
-        # Current physical slot
         self.slot_votes = []
 
-        # Logical bit stream
+        # SOF detection
         self.sof_bits = deque(maxlen=len(SOF))
 
         # Current frame
@@ -253,13 +263,23 @@ class Receiver:
         self.size = None
         self.payload = ""
 
+        # Sequence numbers
+        self.expected_seq = 0
+        self.received_seq = None
+
+        # Payload bit unstuffing
+        self.unstuff_pattern = ""
+        self.skip_stuffed_bit = False
+
     # ========================================================
     # State
     # ========================================================
 
     def transition(self, new_state):
         print(
-            f"{BOLD}{MAGENTA}STATE: {self.state} -> {new_state}{RESET}"
+            f"{BOLD}{MAGENTA}"
+            f"STATE: {self.state} -> {new_state}"
+            f"{RESET}"
         )
 
         self.state = new_state
@@ -291,8 +311,10 @@ class Receiver:
             return
 
         print(
-            f"{CYAN}SYNC: first tone detected = {detected}, "
-            f"symbol clock established{RESET}"
+            f"{CYAN}"
+            f"SYNC: first tone detected = {detected}, "
+            f"symbol clock established"
+            f"{RESET}"
         )
 
         self.synced = True
@@ -315,21 +337,21 @@ class Receiver:
         offset = chunk_start - self.slot_start
         slot_time = offset / SAMPLE_RATE
 
-        # Tone is expected during the ON portion.
         if slot_time < SYMBOL_ON:
             if detected is not None:
                 self.slot_votes.append(detected)
 
-        # During OFF, we deliberately do nothing.
-        # Silence does not create or terminate a bit.
-
     # ========================================================
-    # Complete one physical slot
+    # Complete physical slot
     # ========================================================
 
     def finish_slot(self):
         if not self.slot_votes:
-            print(f"{RED}SLOT: no tone evidence -> lost sync{RESET}")
+            print(
+                f"{RED}"
+                f"SLOT: no tone evidence -> lost sync"
+                f"{RESET}"
+            )
 
             self.synced = False
             return
@@ -344,22 +366,24 @@ class Receiver:
             f"state={self.state}"
         )
 
-        self.process_decoded_bit(bit)
+        self.process_bit(bit)
 
     # ========================================================
     # Logical bit stream
     # ========================================================
 
-    def process_decoded_bit(self, bit):
-
+    def process_bit(self, bit):
         if self.state == "IDLE":
             self.search_sof(bit)
+
+        elif self.state == "READ_SEQ":
+            self.read_seq(bit)
 
         elif self.state == "READ_SIZE":
             self.read_size(bit)
 
         elif self.state == "READ_PAYLOAD":
-            self.read_payload(bit)
+            self.read_payload_bit(bit)
 
     # ========================================================
     # SOF
@@ -374,13 +398,30 @@ class Receiver:
 
         if candidate == SOF:
             print(
-                f"{BOLD}{GREEN}*** SOF DETECTED: {SOF} ***{RESET}"
+                f"{BOLD}{GREEN}"
+                f"*** SOF DETECTED: {SOF} ***"
+                f"{RESET}"
             )
 
             self.sof_bits.clear()
             self.bits = []
+            self.transition("READ_SEQ")
 
-            self.transition("READ_SIZE")
+    # ========================================================
+    # Sequence number
+    # ========================================================
+
+    def read_seq(self, bit):
+        self.received_seq = int(bit)
+
+        print(
+            f"{BOLD}{GREEN}"
+            f"SEQ RECEIVED: {self.received_seq}"
+            f"{RESET}"
+        )
+
+        self.bits = []
+        self.transition("READ_SIZE")
 
     # ========================================================
     # Size
@@ -403,23 +444,50 @@ class Receiver:
         )
 
         print(
-            f"{BOLD}{GREEN}SIZE RECEIVED: {self.size} bits{RESET}"
+            f"{BOLD}{GREEN}"
+            f"SIZE RECEIVED: {self.size} bits"
+            f"{RESET}"
         )
 
         self.bits = []
 
         if self.size <= 0:
-            print("Invalid size.")
+            print(
+                f"{RED}"
+                f"Invalid size."
+                f"{RESET}"
+            )
             self.reset()
             return
+
+        self.unstuff_pattern = ""
+        self.skip_stuffed_bit = False
 
         self.transition("READ_PAYLOAD")
 
     # ========================================================
-    # Payload
+    # Payload + bit unstuffing
     # ========================================================
 
-    def read_payload(self, bit):
+    def read_payload_bit(self, bit):
+        if self.skip_stuffed_bit:
+            self.skip_stuffed_bit = False
+
+            print(
+                f"{CYAN}"
+                f"STUFFED BIT REMOVED: {bit}"
+                f"{RESET}"
+            )
+
+            return
+
+        self.unstuff_pattern += bit
+
+        if len(self.unstuff_pattern) > len(STUFF_PATTERN):
+            self.unstuff_pattern = (
+                self.unstuff_pattern[-len(STUFF_PATTERN):]
+            )
+
         self.bits.append(bit)
 
         print(
@@ -427,16 +495,24 @@ class Receiver:
             f"{len(self.bits)}/{self.size}"
         )
 
+        if self.unstuff_pattern == STUFF_PATTERN:
+            self.skip_stuffed_bit = True
+
         if len(self.bits) != self.size:
             return
 
         self.payload = "".join(self.bits)
 
         print(
-            f"{BOLD}{GREEN}*** FULL FRAME RECEIVED ***{RESET}"
+            f"{BOLD}{GREEN}"
+            f"*** FULL FRAME RECEIVED ***"
+            f"{RESET}"
         )
+
         print(
-            f"{BOLD}{GREEN}PAYLOAD/CODEWORD: {self.payload}{RESET}"
+            f"{BOLD}{GREEN}"
+            f"PAYLOAD/CODEWORD: {self.payload}"
+            f"{RESET}"
         )
 
         self.transition("HAMMING_VALIDATE")
@@ -453,26 +529,73 @@ class Receiver:
         )
 
         if message is None:
-            print("FRAME REJECTED.")
+            print(
+                f"{RED}"
+                f"FRAME REJECTED."
+                f"{RESET}"
+            )
             print("NO ACK SENT.")
 
             self.reset()
             return
 
         print(
-            f"{BOLD}{GREEN}*** FRAME VALID — MESSAGE: {message} ***{RESET}"
+            f"{BOLD}{GREEN}"
+            f"*** FRAME VALID — MESSAGE: {message} ***"
+            f"{RESET}"
         )
 
-        self.transition("SEND_ACK")
+        if self.received_seq == self.expected_seq:
+            print(
+                f"{BOLD}{GREEN}"
+                f"SEQ {self.received_seq} = EXPECTED — "
+                f"DELIVERING"
+                f"{RESET}"
+            )
 
-        self.send_ack()
+            self.expected_seq ^= 1
+
+            self.transition("SEND_ACK")
+            self.send_ack(self.received_seq)
+
+        elif self.received_seq == (
+            self.expected_seq ^ 1
+        ):
+            print(
+                f"{YELLOW}"
+                f"*** DUPLICATE FRAME: "
+                f"SEQ {self.received_seq} ***"
+                f"{RESET}"
+            )
+
+            print(
+                "Message already delivered. "
+                "Resending ACK."
+            )
+
+            self.transition("SEND_ACK")
+            self.send_ack(self.received_seq)
+
+        else:
+            print(
+                f"{RED}"
+                f"Invalid sequence number."
+                f"{RESET}"
+            )
+            print("NO ACK SENT.")
+
+            self.reset()
 
     # ========================================================
     # ACK
     # ========================================================
 
-    def send_ack(self):
-        print(f"{BOLD}{CYAN}*** SENDING ACK: 10 ***{RESET}")
+    def send_ack(self, seq):
+        print(
+            f"{BOLD}{CYAN}"
+            f"*** SENDING ACK: 10{seq} ***"
+            f"{RESET}"
+        )
 
         n = int(
             SAMPLE_RATE * SYMBOL_ON
@@ -494,16 +617,31 @@ class Receiver:
             )
         ).astype(np.float32)
 
+        seq_tone = (
+            high if seq == 1 else low
+        )
+
         silence = np.zeros(
             int(SAMPLE_RATE * SYMBOL_OFF),
             dtype=np.float32
         )
 
+        post_silence = np.zeros(
+            int(POST_SILENCE * SAMPLE_RATE),
+            dtype=np.float32
+        )
+
         audio = np.concatenate(
             [
+                post_silence,
+
+                high,
+                silence,
+
                 low,
                 silence,
-                high,
+
+                seq_tone,
                 silence
             ]
         )
@@ -511,7 +649,11 @@ class Receiver:
         sd.play(audio, SAMPLE_RATE)
         sd.wait()
 
-        print(f"{BOLD}{CYAN}*** ACK SENT: 10 ***{RESET}")
+        print(
+            f"{BOLD}{CYAN}"
+            f"*** ACK SENT: 10{seq} ***"
+            f"{RESET}"
+        )
 
         self.reset()
 
@@ -520,13 +662,16 @@ class Receiver:
     # ========================================================
 
     def reset(self):
-        print(f"{MAGENTA}STATE: -> IDLE{RESET}")
+        print(
+            f"{MAGENTA}"
+            f"STATE: -> IDLE"
+            f"{RESET}"
+        )
 
         self.state = "IDLE"
 
         self.synced = False
         self.slot_start = self.sample_clock
-
         self.slot_votes = []
 
         self.sof_bits.clear()
@@ -534,6 +679,11 @@ class Receiver:
         self.bits = []
         self.size = None
         self.payload = ""
+
+        self.received_seq = None
+
+        self.unstuff_pattern = ""
+        self.skip_stuffed_bit = False
 
 
 # ============================================================
@@ -543,7 +693,11 @@ class Receiver:
 def main():
     receiver = Receiver()
 
-    print(f"{BOLD}{CYAN}AUDIO PROTOCOL RECEIVER{RESET}")
+    print(
+        f"{BOLD}{CYAN}"
+        f"AUDIO PROTOCOL RECEIVER"
+        f"{RESET}"
+    )
 
     print(f"LOW FREQ      = {LOW_FREQ} Hz")
     print(f"HIGH FREQ     = {HIGH_FREQ} Hz")
@@ -562,19 +716,18 @@ def main():
         blocksize=CHUNK_SIZE
     ) as stream:
 
+        paused = False
+
         while True:
-            chunk, overflowed = stream.read(
-                CHUNK_SIZE
-            )
+            try:
+                chunk, overflowed = stream.read(CHUNK_SIZE)
+            except KeyboardInterrupt:
+                paused = not paused
+                print("PAUSED" if paused else "RESUMED")
+                continue
 
-            if overflowed:
-                print(
-                    "WARNING: input overflow"
-                )
-
-            receiver.process_chunk(
-                chunk[:, 0]
-            )
+            if not paused:
+                receiver.process_chunk(chunk[:, 0])
 
 
 if __name__ == "__main__":
